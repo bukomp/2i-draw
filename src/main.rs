@@ -1,9 +1,11 @@
 mod app;
 mod canvas;
+mod gfx;
 mod ui;
 mod update;
 
-use std::io::{stdout, Stdout};
+use std::io::{stdout, Stdout, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -16,13 +18,24 @@ use ratatui::{backend::CrosstermBackend, Terminal};
 
 use app::App;
 
+/// The pixel canvas is on screen (its images must be removed on the way out).
+static GRAPHICS: AtomicBool = AtomicBool::new(false);
+/// The mouse reports pixel positions (SGR-Pixels, mode 1016).
+static PIXEL_MOUSE: AtomicBool = AtomicBool::new(false);
+
+const PIXEL_MOUSE_ON: &[u8] = b"\x1b[?1016h";
+const PIXEL_MOUSE_OFF: &[u8] = b"\x1b[?1016l";
+
 fn restore_terminal() {
     let _ = disable_raw_mode();
-    let _ = execute!(
-        stdout(),
-        LeaveAlternateScreen,
-        DisableMouseCapture
-    );
+    let mut out = stdout();
+    if GRAPHICS.load(Ordering::Relaxed) {
+        let _ = out.write_all(gfx::DELETE_ALL);
+    }
+    if PIXEL_MOUSE.load(Ordering::Relaxed) {
+        let _ = out.write_all(PIXEL_MOUSE_OFF);
+    }
+    let _ = execute!(out, LeaveAlternateScreen, DisableMouseCapture);
 }
 
 fn install_panic_hook() {
@@ -36,6 +49,12 @@ fn install_panic_hook() {
 fn setup_terminal() -> Result<Terminal<CrosstermBackend<Stdout>>> {
     enable_raw_mode()?;
     execute!(stdout(), EnterAlternateScreen, EnableMouseCapture)?;
+    if PIXEL_MOUSE.load(Ordering::Relaxed) {
+        // after EnableMouseCapture: the last coordinate encoding asked for wins
+        let mut out = stdout();
+        out.write_all(PIXEL_MOUSE_ON)?;
+        out.flush()?;
+    }
     let backend = CrosstermBackend::new(stdout());
     let terminal = Terminal::new(backend)?;
     Ok(terminal)
@@ -46,15 +65,55 @@ enum Outcome {
     Update,
 }
 
+const USAGE: &str = "\
+2idraw — paint in the terminal
+
+Usage: 2idraw [--no-graphics]
+
+  --no-graphics   draw with half-block characters even when the terminal
+                  supports the kitty graphics protocol (pixel canvas)
+";
+
 fn main() -> Result<()> {
+    let mut graphics = true;
+    for arg in std::env::args().skip(1) {
+        match arg.as_str() {
+            "--no-graphics" => graphics = false,
+            "-h" | "--help" => {
+                print!("{USAGE}");
+                return Ok(());
+            }
+            other => {
+                eprint!("unknown option: {other}\n\n{USAGE}");
+                std::process::exit(2);
+            }
+        }
+    }
+
     install_panic_hook();
 
     let mut app = App::new();
+
+    // Ask the terminal whether it can show real pixels; if so the canvas is
+    // drawn with the graphics protocol at pixel resolution (see gfx.rs).
+    let mut caps = gfx::Caps::default();
+    if graphics {
+        enable_raw_mode()?;
+        caps = gfx::probe();
+        disable_raw_mode()?;
+    }
+    if let (true, Some(cell)) = (caps.graphics, caps.cell) {
+        app.enable_pixels(cell);
+        app.term_bg = caps.background;
+        GRAPHICS.store(true, Ordering::Relaxed);
+        PIXEL_MOUSE.store(caps.pixel_mouse, Ordering::Relaxed);
+    }
+
     let mut rx = update::spawn_check();
 
     loop {
         let mut terminal = setup_terminal()?;
-        let outcome = run(&mut terminal, &mut app, &mut rx);
+        let outcome = run(&mut terminal, &mut app, &mut rx, &caps);
         restore_terminal();
         let _ = terminal.show_cursor();
         match outcome? {
@@ -72,7 +131,9 @@ fn main() -> Result<()> {
                         #[cfg(unix)]
                         {
                             use std::os::unix::process::CommandExt;
-                            let err = std::process::Command::new(&bin).exec();
+                            let err = std::process::Command::new(&bin)
+                                .args(std::env::args_os().skip(1))
+                                .exec();
                             eprintln!("restart failed ({err}); run {} manually", bin.display());
                         }
                         #[cfg(not(unix))]
@@ -98,7 +159,11 @@ fn run(
     terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
     app: &mut App,
     rx: &mut std::sync::mpsc::Receiver<update::UpdateStatus>,
+    caps: &gfx::Caps,
 ) -> Result<Outcome> {
+    // a fresh alternate screen holds no images: start a new renderer each time
+    let mut renderer = app.gfx.then(gfx::Renderer::new);
+    let pixel_mouse = PIXEL_MOUSE.load(Ordering::Relaxed);
     let mut last_check = std::time::Instant::now();
     let mut manual_check = false;
     loop {
@@ -139,8 +204,12 @@ fn run(
             app.update = st;
         }
 
-        terminal.draw(|f| ui::draw(f, app))?;
+        let area = terminal.draw(|f| ui::draw(f, app))?.area;
+        if let Some(renderer) = renderer.as_mut() {
+            renderer.render(app, area)?;
+        }
 
+        let mut resized = false;
         if event::poll(Duration::from_millis(50))? {
             loop {
                 match event::read()? {
@@ -149,10 +218,20 @@ fn run(
                             app.handle_key(key);
                         }
                     }
-                    Event::Mouse(mouse) => {
+                    Event::Mouse(mut mouse) => {
+                        if pixel_mouse {
+                            // The position is in pixels, and 0-based where the
+                            // parser expects 1-based cells: undo its `- 1`, keep
+                            // the pixels for the canvas, hand out cells.
+                            let x = mouse.column.wrapping_add(1);
+                            let y = mouse.row.wrapping_add(1);
+                            app.mouse_px = Some((x, y));
+                            mouse.column = x / app.cell_px.0;
+                            mouse.row = y / app.cell_px.1;
+                        }
                         app.handle_mouse(mouse);
                     }
-                    Event::Resize(_, _) => {}
+                    Event::Resize(_, _) => resized = true,
                     _ => {}
                 }
 
@@ -160,6 +239,15 @@ fn run(
                     break;
                 }
             }
+        }
+
+        if let (true, Some(renderer)) = (resized, renderer.as_mut()) {
+            // the font size may have changed with the window, and ratatui
+            // clears the screen (images included) when it sees the new size
+            if let Some(cell) = gfx::cell_size(caps) {
+                app.set_cell_px(cell);
+            }
+            renderer.invalidate();
         }
 
         if app.update_requested {

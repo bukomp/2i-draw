@@ -13,6 +13,16 @@ path = "src/main.rs"
 ratatui = "0.29"
 image = { version = "0.25", default-features = false, features = ["png"] }
 anyhow = "1"
+flate2 = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# In pixel-mouse mode (SGR-Pixels) terminals report 0-based coordinates, and
+# crossterm's parser subtracts 1 from them; without this a debug build panics
+# on the overflow when the pointer sits on the first pixel row/column.
+[profile.dev.package.crossterm]
+overflow-checks = false
 
 [profile.release]
 lto = true

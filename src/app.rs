@@ -1,4 +1,4 @@
-use crate::canvas::{Canvas, Px};
+use crate::canvas::{Brush, Canvas, Px};
 use crate::update::UpdateStatus;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
@@ -161,11 +161,25 @@ impl PickerState {
     }
 }
 
+/// Brush diameters offered on the pixel canvas (the half-block canvas uses 1..=4).
+const PIXEL_BRUSHES: [u8; 15] = [1, 2, 3, 4, 6, 8, 10, 12, 16, 20, 24, 32, 40, 48, 64];
+
 pub struct App {
     pub canvas: Canvas,
     pub tool: Tool,
     pub color: u8,          // palette index 0..16
-    pub brush_size: u8,     // 1..=4
+    pub brush_size: u8,     // 1..=4 half-block pixels, or a PIXEL_BRUSHES diameter
+    /// Pixel canvas: drawn with the terminal graphics protocol at real pixel
+    /// resolution (see gfx.rs) instead of two half-block pixels per cell.
+    pub gfx: bool,
+    /// Canvas pixels per terminal cell (w, h): (1, 2) for half-blocks, the
+    /// cell's real pixel size on the pixel canvas.
+    pub cell_px: (u16, u16),
+    /// Mouse position in terminal pixels, set by the event loop before
+    /// `handle_mouse` when the terminal reports pixel coordinates.
+    pub mouse_px: Option<(u16, u16)>,
+    /// The terminal's default background color, when known (pixel canvas only).
+    pub term_bg: Option<(u8, u8, u8)>,
     pub cursor: (i32, i32), // keyboard cursor in canvas pixel coords
     pub show_help: bool,
     pub status: String, // transient message shown in status bar
@@ -194,7 +208,7 @@ pub struct App {
     select_anchor: Option<(i32, i32)>,
     move_grab: Option<(i32, i32)>, // grab offset from floating origin
     clipboard: Option<(u16, u16, Vec<Px>)>,
-    pan_last: Option<(u16, u16)>, // terminal cell coords of last middle-drag position
+    pan_last: Option<(i32, i32)>, // last middle-drag position, in canvas pixels from the screen origin
 }
 
 impl App {
@@ -204,6 +218,10 @@ impl App {
             tool: Tool::Brush,
             color: 7,
             brush_size: 1,
+            gfx: false,
+            cell_px: (1, 2),
+            mouse_px: None,
+            term_bg: None,
             cursor: (0, 0),
             show_help: false,
             status: "press ? for help".to_string(),
@@ -234,6 +252,71 @@ impl App {
         }
     }
 
+    /// Switch to the pixel canvas. `cell` is the pixel size of a terminal cell.
+    /// Call before anything is drawn: existing content is not rescaled.
+    pub fn enable_pixels(&mut self, cell: (u16, u16)) {
+        self.gfx = true;
+        self.set_cell_px(cell);
+        // start with a pen about a third of a cell wide
+        let want = (self.cell_px.0 / 3).max(2);
+        self.brush_size = PIXEL_BRUSHES
+            .iter()
+            .copied()
+            .rev()
+            .find(|&s| s as u16 <= want)
+            .unwrap_or(PIXEL_BRUSHES[0]);
+        self.status = "pixel canvas — press ? for help".to_string();
+    }
+
+    /// Follow a change of the terminal's cell size (font zoom). Pixel canvas only.
+    pub fn set_cell_px(&mut self, cell: (u16, u16)) {
+        if self.gfx {
+            self.cell_px = (cell.0.max(1), cell.1.max(1));
+        }
+    }
+
+    pub fn brush(&self) -> Brush {
+        Brush {
+            size: self.brush_size,
+            round: self.gfx,
+        }
+    }
+
+    /// Canvas rows one mouse position stands for: a whole cell (both half-block
+    /// pixels) on the half-block canvas, a single pixel on the pixel canvas.
+    fn foot(&self) -> i32 {
+        if self.gfx {
+            1
+        } else {
+            2
+        }
+    }
+
+    /// Size of the visible part of the canvas, in canvas pixels.
+    pub fn viewport_px(&self) -> (u16, u16) {
+        (
+            self.canvas_area.width.saturating_mul(self.cell_px.0),
+            self.canvas_area.height.saturating_mul(self.cell_px.1),
+        )
+    }
+
+    fn step_brush(&mut self, up: bool) {
+        if self.gfx {
+            let last = PIXEL_BRUSHES.len() - 1;
+            let i = PIXEL_BRUSHES
+                .iter()
+                .position(|&s| s >= self.brush_size)
+                .unwrap_or(last);
+            let i = if up { (i + 1).min(last) } else { i.saturating_sub(1) };
+            self.brush_size = PIXEL_BRUSHES[i];
+        } else if up {
+            self.brush_size = (self.brush_size + 1).min(4);
+        } else {
+            self.brush_size = self.brush_size.saturating_sub(1).max(1);
+        }
+        self.status = format!("size {}", self.brush_size);
+    }
+
     /// Stamp any in-progress floating selection back onto the canvas and clear
     /// floating/move_grab state. No-op if there is no floating selection.
     fn commit_floating(&mut self) {
@@ -262,25 +345,28 @@ impl App {
         Some(self.color)
     }
 
-    /// Clamp the view offset so the viewport stays inside the canvas; keep view_y even.
+    /// Clamp the view offset so the viewport stays inside the canvas; on the
+    /// half-block canvas keep view_y even (a cell shows a whole pixel pair).
     /// Uses self.canvas_area for the viewport size. Safe when canvas_area is 0-sized.
     pub fn clamp_view(&mut self) {
-        let vw = self.canvas_area.width;
-        let vh = self.canvas_area.height as u16 * 2;
+        let (vw, vh) = self.viewport_px();
         self.view_x = self.view_x.min(self.canvas.width.saturating_sub(vw));
         self.view_y = self.view_y.min(self.canvas.height.saturating_sub(vh));
-        self.view_y &= !1;
+        if !self.gfx {
+            self.view_y &= !1;
+        }
     }
 
     /// Scroll the view minimally so the keyboard cursor's cell is visible.
     fn scroll_cursor_into_view(&mut self) {
-        let vw = self.canvas_area.width as i32;
-        let vh = self.canvas_area.height as i32 * 2;
+        let (vw, vh) = self.viewport_px();
+        let (vw, vh) = (vw as i32, vh as i32);
         if vw == 0 || vh == 0 {
             return;
         }
         let (cx, cy) = self.cursor;
-        let cy_top = cy & !1;
+        // rows the cursor occupies: its whole cell on the half-block canvas
+        let (cy_top, cy_bottom) = if self.gfx { (cy, cy) } else { (cy & !1, (cy & !1) + 1) };
         let mut view_x = self.view_x as i32;
         let mut view_y = self.view_y as i32;
         if cx < view_x {
@@ -292,8 +378,8 @@ impl App {
         if cy_top < view_y {
             view_y = cy_top;
         }
-        if cy_top + 1 >= view_y + vh {
-            view_y = cy_top + 2 - vh;
+        if cy_bottom >= view_y + vh {
+            view_y = cy_bottom + 1 - vh;
         }
         self.view_x = view_x.max(0) as u16;
         self.view_y = view_y.max(0) as u16;
@@ -487,18 +573,8 @@ impl App {
                 self.color = (self.color + 1) % 16;
                 self.status = format!("color {}", self.color);
             }
-            KeyCode::Char('+') | KeyCode::Char('=') => {
-                if self.brush_size < 4 {
-                    self.brush_size += 1;
-                }
-                self.status = format!("size {}", self.brush_size);
-            }
-            KeyCode::Char('-') => {
-                if self.brush_size > 1 {
-                    self.brush_size -= 1;
-                }
-                self.status = format!("size {}", self.brush_size);
-            }
+            KeyCode::Char('+') | KeyCode::Char('=') => self.step_brush(true),
+            KeyCode::Char('-') => self.step_brush(false),
             KeyCode::Char('u') => {
                 if self.canvas.undo() {
                     self.status = "undo".to_string();
@@ -554,33 +630,27 @@ impl App {
                     self.status = "deleted".to_string();
                 }
             }
-            KeyCode::Up => {
+            KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right => {
+                let (dx, dy) = match key.code {
+                    KeyCode::Up => (0, -1),
+                    KeyCode::Down => (0, 1),
+                    KeyCode::Left => (-1, 0),
+                    _ => (1, 0),
+                };
+                let (pw, ph) = (self.cell_px.0 as i32, self.cell_px.1 as i32);
                 if key.modifiers.contains(KeyModifiers::SHIFT) {
-                    self.pan_by(0, -4);
+                    // pan by 4 columns / 2 rows
+                    self.pan_by(dx * 4 * pw, dy * 2 * ph);
                     return;
                 }
-                self.move_cursor_or_selection(0, -1)
-            }
-            KeyCode::Down => {
-                if key.modifiers.contains(KeyModifiers::SHIFT) {
-                    self.pan_by(0, 4);
-                    return;
-                }
-                self.move_cursor_or_selection(0, 1)
-            }
-            KeyCode::Left => {
-                if key.modifiers.contains(KeyModifiers::SHIFT) {
-                    self.pan_by(-4, 0);
-                    return;
-                }
-                self.move_cursor_or_selection(-1, 0)
-            }
-            KeyCode::Right => {
-                if key.modifiers.contains(KeyModifiers::SHIFT) {
-                    self.pan_by(4, 0);
-                    return;
-                }
-                self.move_cursor_or_selection(1, 0)
+                // One half-block pixel per press; on the pixel canvas that is a
+                // column across / half a row down, or a single pixel with Ctrl.
+                let (sx, sy) = if self.gfx && !key.modifiers.contains(KeyModifiers::CONTROL) {
+                    (pw, (ph / 2).max(1))
+                } else {
+                    (1, 1)
+                };
+                self.move_cursor_or_selection(dx * sx, dy * sy)
             }
             KeyCode::Char(' ') => {
                 self.apply_tool_at_cursor();
@@ -590,7 +660,7 @@ impl App {
     }
 
     /// Arrow-key handler: when the Select tool is active with a live (non-floating)
-    /// selection, nudges the selected pixels 1px; otherwise moves the keyboard cursor.
+    /// selection, nudges the selected pixels by (dx,dy); otherwise moves the keyboard cursor.
     fn move_cursor_or_selection(&mut self, dx: i32, dy: i32) {
         if self.tool == Tool::Select && self.floating.is_none() {
             if let Some(mut sel) = self.selection {
@@ -620,12 +690,12 @@ impl App {
             Tool::Brush => {
                 self.canvas.snapshot();
                 let px = self.current_px();
-                self.canvas.paint(x, y, self.brush_size, px);
+                self.canvas.paint(x, y, self.brush(), px);
                 self.status = "painted".to_string();
             }
             Tool::Eraser => {
                 self.canvas.snapshot();
-                self.canvas.paint(x, y, self.brush_size, None);
+                self.canvas.paint(x, y, self.brush(), None);
                 self.status = "erased".to_string();
             }
             Tool::Fill => {
@@ -655,7 +725,8 @@ impl App {
             let name = format!("paintings/painting-{:02}.png", self.save_counter);
             let path = std::path::Path::new(&name);
             if !path.exists() {
-                match self.canvas.export_png(path) {
+                // the pixel canvas is already at screen resolution
+                match self.canvas.export_png(path, if self.gfx { 1 } else { 8 }) {
                     Ok(()) => {
                         self.status = format!("saved {}", name);
                     }
@@ -679,7 +750,8 @@ impl App {
             let name = format!("paintings/ascii-{:02}.txt", self.ascii_counter);
             let path = std::path::Path::new(&name);
             if !path.exists() {
-                let contents = self.canvas.to_ascii().join("\n") + "\n";
+                let (bw, bh) = self.cell_px;
+                let contents = self.canvas.to_ascii(bw, bh).join("\n") + "\n";
                 match std::fs::write(path, contents) {
                     Ok(()) => {
                         self.status = format!("saved {}", name);
@@ -703,11 +775,47 @@ impl App {
             && m.row >= area.y
             && m.row < area.y + area.height
         {
-            let x = (m.column - area.x) as i32 + self.view_x as i32;
-            let y = ((m.row - area.y) as i32) * 2 + self.view_y as i32;
-            Some((x, y))
+            let (pw, ph) = (self.cell_px.0 as i32, self.cell_px.1 as i32);
+            let (x, y) = match self.mouse_px {
+                // pixel-precise pointer
+                Some((mx, my)) => (
+                    mx as i32 - area.x as i32 * pw,
+                    my as i32 - area.y as i32 * ph,
+                ),
+                None => {
+                    let x = (m.column - area.x) as i32 * pw;
+                    let y = (m.row - area.y) as i32 * ph;
+                    if self.gfx {
+                        // cell-precise pointer on the pixel canvas: aim at the cell center
+                        (x + pw / 2, y + ph / 2)
+                    } else {
+                        (x, y)
+                    }
+                }
+            };
+            Some((x + self.view_x as i32, y + self.view_y as i32))
         } else {
             None
+        }
+    }
+
+    /// Mouse position in canvas-pixel units measured from the screen origin
+    /// (not the canvas origin); only differences are meaningful. Used for panning.
+    fn mouse_screen_px(&self, m: &MouseEvent) -> (i32, i32) {
+        match self.mouse_px {
+            Some((mx, my)) => (mx as i32, my as i32),
+            None => (
+                m.column as i32 * self.cell_px.0 as i32,
+                m.row as i32 * self.cell_px.1 as i32,
+            ),
+        }
+    }
+
+    /// Stamp the brush at a mouse position (see [`App::foot`]).
+    fn paint_at(&mut self, x: i32, y: i32, px: Px) {
+        let brush = self.brush();
+        for d in 0..self.foot() {
+            self.canvas.paint(x, y + d, brush, px);
         }
     }
 
@@ -745,8 +853,10 @@ impl App {
                 self.cursor = (x, y);
                 if let Some((lx, ly)) = self.drag_last {
                     let px = if erase { None } else { self.current_px() };
-                    self.canvas.line(lx, ly, x, y, self.brush_size, px);
-                    self.canvas.line(lx, ly + 1, x, y + 1, self.brush_size, px);
+                    let brush = self.brush();
+                    for d in 0..self.foot() {
+                        self.canvas.line(lx, ly + d, x, y + d, brush, px);
+                    }
                 }
                 self.drag_last = Some((x, y));
             }
@@ -843,9 +953,10 @@ impl App {
                 if let Some((x, y)) = self.mouse_to_canvas_px(&m) {
                     self.cursor = (x, y);
                     if self.tool == Tool::Select {
+                        let foot = self.foot();
                         let hit = self
                             .selection
-                            .map_or(false, |s| s.contains(x, y) || s.contains(x, y + 1));
+                            .map_or(false, |s| (0..foot).any(|d| s.contains(x, y + d)));
                         if hit {
                             let sel = self.selection.unwrap();
                             self.canvas.snapshot();
@@ -862,7 +973,7 @@ impl App {
                             self.status = "moving".to_string();
                         } else {
                             self.select_anchor = Some((x, y));
-                            self.selection = Some(SelRect { x, y, w: 1, h: 2 });
+                            self.selection = Some(SelRect { x, y, w: 1, h: foot as u16 });
                             self.status = "selecting".to_string();
                         }
                     } else {
@@ -870,15 +981,13 @@ impl App {
                             Tool::Brush => {
                                 self.canvas.snapshot();
                                 let px = self.current_px();
-                                self.canvas.paint(x, y, self.brush_size, px);
-                                self.canvas.paint(x, y + 1, self.brush_size, px);
+                                self.paint_at(x, y, px);
                                 self.stroke_active = true;
                                 self.drag_last = Some((x, y));
                             }
                             Tool::Eraser => {
                                 self.canvas.snapshot();
-                                self.canvas.paint(x, y, self.brush_size, None);
-                                self.canvas.paint(x, y + 1, self.brush_size, None);
+                                self.paint_at(x, y, None);
                                 self.stroke_active = true;
                                 self.drag_last = Some((x, y));
                             }
@@ -900,15 +1009,14 @@ impl App {
                 }
             }
             MouseEventKind::Down(MouseButton::Middle) => {
-                self.pan_last = Some((m.column, m.row));
+                self.pan_last = Some(self.mouse_screen_px(&m));
                 self.status = "panning".to_string();
             }
             MouseEventKind::Down(MouseButton::Right) => {
                 if let Some((x, y)) = self.mouse_to_canvas_px(&m) {
                     self.cursor = (x, y);
                     self.canvas.snapshot();
-                    self.canvas.paint(x, y, self.brush_size, None);
-                    self.canvas.paint(x, y + 1, self.brush_size, None);
+                    self.paint_at(x, y, None);
                     self.stroke_active = true;
                     self.drag_last = Some((x, y));
                 }
@@ -934,7 +1042,7 @@ impl App {
                             let x0 = ax.min(x);
                             let x1 = ax.max(x);
                             let y0 = ay.min(y);
-                            let y1 = ay.max(y) + 1;
+                            let y1 = ay.max(y) + self.foot() - 1;
                             self.selection = Some(SelRect {
                                 x: x0,
                                 y: y0,
@@ -953,11 +1061,9 @@ impl App {
             }
             MouseEventKind::Drag(MouseButton::Middle) => {
                 if let Some((lx, ly)) = self.pan_last {
-                    self.pan_by(
-                        lx as i32 - m.column as i32,
-                        (ly as i32 - m.row as i32) * 2,
-                    );
-                    self.pan_last = Some((m.column, m.row));
+                    let (x, y) = self.mouse_screen_px(&m);
+                    self.pan_by(lx - x, ly - y);
+                    self.pan_last = Some((x, y));
                 }
             }
             MouseEventKind::Up(_) => {
@@ -970,17 +1076,15 @@ impl App {
                 self.drag_last = None;
                 self.pan_last = None;
             }
-            MouseEventKind::ScrollUp => {
-                if self.brush_size < 4 {
-                    self.brush_size += 1;
+            MouseEventKind::ScrollUp => self.step_brush(true),
+            MouseEventKind::ScrollDown => self.step_brush(false),
+            MouseEventKind::Moved => {
+                // the pixel canvas shows the brush outline under the pointer
+                if self.gfx {
+                    if let Some(p) = self.mouse_to_canvas_px(&m) {
+                        self.cursor = p;
+                    }
                 }
-                self.status = format!("size {}", self.brush_size);
-            }
-            MouseEventKind::ScrollDown => {
-                if self.brush_size > 1 {
-                    self.brush_size -= 1;
-                }
-                self.status = format!("size {}", self.brush_size);
             }
             _ => {}
         }

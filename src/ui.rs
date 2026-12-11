@@ -17,6 +17,17 @@ const SELECT_FG: Color = Color::Rgb(255, 220, 120);
 const SEL_TINT: (u8, u8, u8) = (150, 140, 235);
 const SEL_EMPTY_A: Color = Color::Rgb(45, 45, 70);
 const SEL_EMPTY_B: Color = Color::Rgb(52, 52, 78);
+/// Popups get an explicit background on the pixel canvas: the canvas image is
+/// drawn beneath cell backgrounds, so only cells with a non-default one hide it.
+const POPUP_BG: Color = Color::Rgb(18, 18, 26);
+
+fn popup_style(app: &App) -> Style {
+    if app.gfx {
+        Style::default().bg(POPUP_BG)
+    } else {
+        Style::default()
+    }
+}
 
 const TOOLS: [Tool; 5] = [
     Tool::Brush,
@@ -56,13 +67,47 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     draw_status(frame, app, status_area);
 
     if app.show_help {
-        draw_help(frame, frame.area());
+        draw_help(frame, app, frame.area());
     }
 
     draw_picker(frame, app);
 
     if app.ascii_preview {
         draw_ascii_preview(frame, app);
+    }
+
+    if app.gfx {
+        keep_popups_opaque(frame, app);
+    }
+}
+
+/// On the pixel canvas the canvas image lies beneath the cells and shows
+/// through every cell whose background *is* the terminal's default color —
+/// also when a popup asks for that exact color explicitly (say, the black end
+/// of the color picker on a black terminal). Nudge such cells off by one.
+fn keep_popups_opaque(frame: &mut Frame, app: &App) {
+    // without an answer from the terminal, black is the likeliest default
+    let default_bg = app.term_bg.unwrap_or((0, 0, 0));
+    let nudge = |c: &mut Color| {
+        if let Color::Rgb(r, g, b) = *c {
+            if (r, g, b) == default_bg {
+                *c = Color::Rgb(r, g, if b == 255 { 254 } else { b + 1 });
+            }
+        }
+    };
+    let area = app.canvas_area.intersection(frame.area());
+    let buf = frame.buffer_mut();
+    for y in area.top()..area.bottom() {
+        for x in area.left()..area.right() {
+            if let Some(cell) = buf.cell_mut((x, y)) {
+                // a reversed cell is filled with its foreground color
+                if cell.modifier.contains(Modifier::REVERSED) {
+                    nudge(&mut cell.fg);
+                } else {
+                    nudge(&mut cell.bg);
+                }
+            }
+        }
     }
 }
 
@@ -157,10 +202,14 @@ fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect) {
     y += 1; // blank line
 
     if y < inner.y + inner.height {
-        let filled = app.brush_size.min(4);
         let mut dots = String::from("size ");
-        for i in 0..4u8 {
-            dots.push(if i < filled { '●' } else { '○' });
+        if app.gfx {
+            dots.push_str(&format!("{} px", app.brush_size));
+        } else {
+            let filled = app.brush_size.min(4);
+            for i in 0..4u8 {
+                dots.push(if i < filled { '●' } else { '○' });
+            }
         }
         buf.set_string(inner.x, y, &dots, Style::default());
         y += 1;
@@ -195,8 +244,9 @@ fn draw_canvas(frame: &mut Frame, app: &mut App, area: Rect) {
 
     if probe_inner.width != 0 && probe_inner.height != 0 {
         // Grow-only resize: never shrink the canvas, even if the viewport shrinks.
-        let nw = app.canvas.width.max(probe_inner.width);
-        let nh = app.canvas.height.max(probe_inner.height * 2);
+        let (vw, vh) = app.viewport_px();
+        let nw = app.canvas.width.max(vw);
+        let nh = app.canvas.height.max(vh);
         if (nw, nh) != (app.canvas.width, app.canvas.height) {
             app.canvas.resize(nw, nh);
         }
@@ -204,8 +254,7 @@ fn draw_canvas(frame: &mut Frame, app: &mut App, area: Rect) {
     app.clamp_view();
     app.clamp_cursor();
 
-    let vw = probe_inner.width;
-    let vh = probe_inner.height * 2;
+    let (vw, vh) = app.viewport_px();
     let title = if app.view_x != 0 || app.view_y != 0 || app.canvas.width > vw || app.canvas.height > vh
     {
         format!(
@@ -225,6 +274,12 @@ fn draw_canvas(frame: &mut Frame, app: &mut App, area: Rect) {
     frame.render_widget(block, area);
 
     if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    if app.gfx {
+        // The cells stay blank with the default background: gfx::Renderer
+        // paints the canvas (and its cursor) as an image beneath them.
         return;
     }
 
@@ -274,7 +329,7 @@ fn draw_canvas(frame: &mut Frame, app: &mut App, area: Rect) {
 
 /// Resolve the pixel that should actually be drawn at (x,y), accounting for
 /// a floating layer (which wins over the canvas when it has an opaque cell).
-fn effective_px(app: &App, x: i32, y: i32) -> Option<u8> {
+pub fn effective_px(app: &App, x: i32, y: i32) -> Option<u8> {
     if let Some(floating) = &app.floating {
         if x >= floating.x
             && x < floating.x + floating.w as i32
@@ -303,19 +358,16 @@ fn blend_rgba(r: u8, g: u8, b: u8, a: u8, base: (u8, u8, u8)) -> (u8, u8, u8) {
     (blend(r, base.0), blend(g, base.1), blend(b, base.2))
 }
 
-/// The checkerboard base color a cell would show if it were empty (None pixel),
-/// matching the choice made in the `None` arm of `pixel_color` below.
-fn checker_rgb(x: i32, y: i32, in_sel: bool) -> (u8, u8, u8) {
-    let c = if in_sel {
-        if (x + y) % 2 == 0 {
-            SEL_EMPTY_A
-        } else {
-            SEL_EMPTY_B
-        }
-    } else if (x + y) % 2 == 0 {
-        DIM_BG_A
-    } else {
-        DIM_BG_B
+/// The checkerboard base color an empty (None) pixel shows. The squares are
+/// `1 << checker` pixels wide: 0 on the half-block canvas, larger on the pixel
+/// canvas where a one-pixel checker would just read as grey.
+fn checker_rgb(x: i32, y: i32, in_sel: bool, checker: u8) -> (u8, u8, u8) {
+    let even = ((x >> checker) + (y >> checker)) % 2 == 0;
+    let c = match (in_sel, even) {
+        (true, true) => SEL_EMPTY_A,
+        (true, false) => SEL_EMPTY_B,
+        (false, true) => DIM_BG_A,
+        (false, false) => DIM_BG_B,
     };
     match c {
         Color::Rgb(r, g, b) => (r, g, b),
@@ -323,18 +375,21 @@ fn checker_rgb(x: i32, y: i32, in_sel: bool) -> (u8, u8, u8) {
     }
 }
 
-fn pixel_color(
+/// The on-screen color of canvas pixel (x,y) holding `px`: palette color
+/// blended over the checkerboard, tinted when inside the selection.
+pub fn pixel_rgb(
     px: Option<u8>,
     x: i32,
     y: i32,
     in_sel: bool,
     palette: &[(u8, u8, u8, u8); 16],
-) -> Color {
+    checker: u8,
+) -> (u8, u8, u8) {
     match px {
         Some(i) => {
             let (r, g, b, a) = palette[i as usize % palette.len()];
             let (r, g, b) = if a < 255 {
-                blend_rgba(r, g, b, a, checker_rgb(x, y, in_sel))
+                blend_rgba(r, g, b, a, checker_rgb(x, y, in_sel, checker))
             } else {
                 (r, g, b)
             };
@@ -345,25 +400,24 @@ fn pixel_color(
                     let a = a as f32;
                     (c + 0.35 * (a - c)).round().clamp(0.0, 255.0) as u8
                 };
-                Color::Rgb(blend(r, ar), blend(g, ag), blend(b, ab))
+                (blend(r, ar), blend(g, ag), blend(b, ab))
             } else {
-                Color::Rgb(r, g, b)
+                (r, g, b)
             }
         }
-        None => {
-            if in_sel {
-                if (x + y) % 2 == 0 {
-                    SEL_EMPTY_A
-                } else {
-                    SEL_EMPTY_B
-                }
-            } else if (x + y) % 2 == 0 {
-                DIM_BG_A
-            } else {
-                DIM_BG_B
-            }
-        }
+        None => checker_rgb(x, y, in_sel, checker),
     }
+}
+
+fn pixel_color(
+    px: Option<u8>,
+    x: i32,
+    y: i32,
+    in_sel: bool,
+    palette: &[(u8, u8, u8, u8); 16],
+) -> Color {
+    let (r, g, b) = pixel_rgb(px, x, y, in_sel, palette, 0);
+    Color::Rgb(r, g, b)
 }
 
 fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
@@ -404,11 +458,8 @@ fn centered_rect(width: u16, height: u16, area: Rect) -> Rect {
     Rect::new(x, y, w, h)
 }
 
-fn draw_help(frame: &mut Frame, area: Rect) {
-    let popup = centered_rect(48, 29, area);
-    frame.render_widget(Clear, popup);
-
-    let lines = vec![
+fn draw_help(frame: &mut Frame, app: &App, area: Rect) {
+    let mut lines = vec![
         Line::from("Mouse"),
         Line::from("  left click/drag   paint"),
         Line::from("  right click/drag  erase"),
@@ -438,12 +489,20 @@ fn draw_help(frame: &mut Frame, area: Rect) {
         Line::from("  q         quit"),
         Line::from("  Esc       deselect / quit"),
     ];
+    if app.gfx {
+        let at = lines.len() - 12;
+        lines.insert(at, Line::from("  Ctrl+arrows   move cursor 1 px"));
+    }
+
+    let popup = centered_rect(48, lines.len() as u16 + 2, area);
+    frame.render_widget(Clear, popup);
 
     let block = Block::default()
         .title(" keys ")
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(ACCENT));
+        .border_style(Style::default().fg(ACCENT))
+        .style(popup_style(app));
 
     let para = Paragraph::new(lines)
         .block(block)
@@ -467,7 +526,8 @@ fn draw_picker(frame: &mut Frame, app: &mut App) {
         .title(title)
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(ACCENT));
+        .border_style(Style::default().fg(ACCENT))
+        .style(popup_style(app));
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
 
@@ -661,7 +721,8 @@ fn draw_ascii_preview(frame: &mut Frame, app: &App) {
         .title(" ascii preview — Enter save · Esc close ")
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(ACCENT));
+        .border_style(Style::default().fg(ACCENT))
+        .style(popup_style(app));
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
 
@@ -669,9 +730,11 @@ fn draw_ascii_preview(frame: &mut Frame, app: &App) {
         return;
     }
 
-    let lines = app.canvas.to_ascii();
-    let skip = (app.view_y / 2) as usize;
-    let view_x = app.view_x as usize;
+    // one character per terminal cell, scrolled like the canvas view
+    let (bw, bh) = app.cell_px;
+    let lines = app.canvas.to_ascii(bw, bh);
+    let skip = (app.view_y / bh.max(1)) as usize;
+    let view_x = (app.view_x / bw.max(1)) as usize;
     let style = Style::default()
         .fg(Color::Rgb(220, 220, 230))
         .bg(Color::Rgb(12, 12, 16));
